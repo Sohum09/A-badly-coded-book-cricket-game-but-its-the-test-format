@@ -29,8 +29,14 @@ Pitches now wear over five days:
 
 Second and third new balls (every 80 overs) give the bowlers a lift for 8 overs.
 
-Time: 5 days x 3 sessions x 30 overs. Rain and bad light can eat into
-sessions; wet venues (England, New Zealand, Sri Lanka, Ireland) get more of it.
+Time: 5 days x 3 sessions x 30 overs.
+
+Weather: each Test gets a forecast (Sunny, Mixed, Unsettled, Stormy); wet
+venues (England, New Zealand, Sri Lanka, Ireland, Bangladesh, West Indies)
+draw gloomier ones.
+Rain can wash out whole days or sessions, delay a start, or stop play
+partway through a session. Bad light can end the day early. Wet weather
+tends to linger, so one rainy session makes the next more likely to be wet.
 
 Outfield: Slow, Normal or Fast, chosen at random.
 
@@ -255,7 +261,7 @@ def bowl_ball(tail, aggression, outfield, inn_no, inn_balls):
 
 PITCHES = ["NORMAL", "GREEN", "DRY", "FLAT"]
 OUTFIELD_NAMES = {-1: "Slow", 0: "Normal", 1: "Fast"}
-WET_VENUES = ["ENGLAND", "SRI LANKA", "NEW ZEALAND", "IRELAND"]
+WET_VENUES = ["ENGLAND", "SRI LANKA", "NEW ZEALAND", "IRELAND", "BANGLADESH", "WEST INDIES"]
 
 AGGRESSION_LABEL = {
     1:  ("Bowler-friendly", RED),
@@ -334,21 +340,31 @@ class Clock:
                 breaks.append((d, self.BREAK_NAMES[s]))
         return breaks
 
-    def weather_check(self):
-        """Rolled at the start of each session. Returns (message, balls lost) or None."""
-        if self.is_over():
-            return None
-        rain_chance = 0.07 if self.wet else 0.025
-        roll = random.random()
-        if roll < rain_chance:
-            lost = random.randint(5, 30) * 6
-            if lost >= self.SESSION_BALLS:
-                return "Rain! The whole session is washed out.", self.SESSION_BALLS
-            return f"Rain stops play! {lost // 6} overs lost.", lost
-        if self.session == 2 and roll < rain_chance + (0.06 if self.wet else 0.02):
-            lost = random.randint(4, 15) * 6
-            return f"Bad light! The umpires take the players off early. {lost // 6} overs lost.", lost
-        return None
+    def session_end(self):
+        return (self.elapsed // self.SESSION_BALLS + 1) * self.SESSION_BALLS
+
+# ----------------------------------------------------------------------------
+# Weather
+# ----------------------------------------------------------------------------
+
+# Every Test gets a forecast. "rain" is the chance of rain in a session,
+# "washout" the chance a whole day is lost, "light" the chance bad light
+# cuts the evening session short. Rain in one session makes the next one
+# (or the next day) more likely to be wet too, so bad spells cluster.
+FORECASTS = {
+    "Sunny":     {"rain": 0.03, "washout": 0.00, "light": 0.03, "colour": YELLOW,
+                  "text": "Blue skies all week. Nothing will save the batters but their own bats."},
+    "Mixed":     {"rain": 0.12, "washout": 0.05, "light": 0.08, "colour": CYAN,
+                  "text": "Sunshine and the odd shower. Keep an eye on the sky."},
+    "Unsettled": {"rain": 0.28, "washout": 0.15, "light": 0.15, "colour": BLUE,
+                  "text": "Showers and gloom forecast. The covers will be busy."},
+    "Stormy":    {"rain": 0.40, "washout": 0.30, "light": 0.20, "colour": BLUE,
+                  "text": "Heavy rain forecast for most of the week. The groundstaff are already nervous."},
+}
+FORECAST_WEIGHTS = {
+    True:  {"Sunny": 1.5, "Mixed": 3, "Unsettled": 3, "Stormy": 2.5},       # wet venues
+    False: {"Sunny": 5, "Mixed": 3, "Unsettled": 1.5, "Stormy": 0.8},   # everywhere else
+}
 
 # ----------------------------------------------------------------------------
 # Squads
@@ -555,6 +571,10 @@ class Match:
         self.base = base_aggression(pitch, 1)
         self.shown_aggression = None
         self.balls_lost = 0          # to rain and bad light
+        weights = FORECAST_WEIGHTS[self.clock.wet]
+        self.forecast = random.choices(list(weights), weights=list(weights.values()))[0]
+        self.wet_spell = False       # did it rain last session?
+        self.interrupt = None        # (at elapsed ball, balls lost, "rain"/"light", description)
 
     def global_balls(self):
         """(balls bowled, balls the weather allowed) - the old global ball count."""
@@ -584,24 +604,104 @@ class Match:
                 say(paint(f"  >> {condition_message(self.pitch, agg, reason)} ({label})", colour))
             self.shown_aggression = agg
 
-    def new_session(self):
-        """Start-of-session housekeeping: weather and pitch wear."""
-        self.base = base_aggression(self.pitch, self.clock.day)
-        msgs = []
-        while True:
-            weather = self.clock.weather_check()
-            if not weather:
+    def lose_time(self, balls):
+        """Rain or bad light eats balls. Returns the breaks crossed."""
+        balls = min(balls, Clock.TOTAL - self.clock.elapsed)
+        self.balls_lost += balls
+        return self.clock.advance(balls)
+
+    def start_session(self):
+        """Roll the weather for the session about to start (pitch wear too).
+        Washed-out sessions and days are skipped here. Returns lines to print."""
+        c = self.clock
+        f = FORECASTS[self.forecast]
+        lines = []
+        self.interrupt = None
+        while not c.is_over():
+            self.base = base_aggression(self.pitch, c.day)
+            day, session = c.day, c.session
+            name = c.SESSION_NAMES[session].lower()
+            rained_before = self.wet_spell
+            self.wet_spell = False
+
+            # The whole day?
+            if session == 0 and random.random() < f["washout"] * (2 if rained_before else 1):
+                lines.append(paint(f"  ☂ Persistent rain. Day {day} is washed out without a ball bowled.", BLUE, BOLD))
+                self.lose_time(c.DAY_BALLS)
+                lines.append(paint(f"  Stumps, Day {day} (no play).", CYAN))
+                self.wet_spell = True
+                continue
+
+            # Rain at some point in this session?
+            if random.random() < min(0.8, f["rain"] * (1.8 if rained_before else 1)):
+                self.wet_spell = True
+                roll = random.random()
+                if roll < 0.3:
+                    lines.append(paint(f"  ☂ Rain! The {name} session on Day {day} is washed out.", BLUE, BOLD))
+                    self.lose_time(c.SESSION_BALLS)
+                    lines.append(paint(f"  {c.BREAK_NAMES[session]}, Day {day} (no play).", CYAN))
+                    continue
+                if roll < 0.55:
+                    lost, what = random.randint(10, 30) * 6, "Heavy rain sweeps in"
+                else:
+                    lost, what = random.randint(3, 10) * 6, "A passing shower"
+                offset = random.randint(0, c.SESSION_BALLS - 1)
+                if offset < 6:
+                    lines.append(paint(f"  ☂ {what}. The start of the {name} session is delayed, "
+                                       f"{lost // 6} overs lost.", BLUE, BOLD))
+                    if self.lose_time(lost):
+                        lines.append(paint(f"  {c.BREAK_NAMES[session]}, Day {day} (no play).", CYAN))
+                        continue
+                else:
+                    self.interrupt = (c.elapsed + offset, lost, "rain", what)
                 break
-            msg, lost = weather
-            msgs.append(paint(f"  ☂ {msg}", BLUE, BOLD))
-            lost = min(lost, Clock.TOTAL - self.clock.elapsed)
-            self.balls_lost += lost
-            breaks = self.clock.advance(lost)
-            for d, name in breaks:
-                msgs.append(paint(f"  {name}, Day {d}.", CYAN))
+
+            # Gloom in the evening?
+            if session == 2 and random.random() < f["light"] + (0.05 if c.wet else 0):
+                lost = random.randint(4, 20) * 6
+                self.interrupt = (c.session_end() - lost, lost, "light", "")
+            break
+        return lines
+
+    def after_ball(self, inn):
+        """Move the clock on one ball, handling interruptions and breaks.
+        Returns (lines to print, whether a scheduled break was crossed)."""
+        c = self.clock
+        lines = []
+        breaks = c.advance(1)
+        score = f"{inn.batting.name} {inn.runs}/{inn.wickets} ({inn.overs()} ov)"
+        if not breaks and self.interrupt and c.elapsed >= self.interrupt[0]:
+            _, lost, kind, what = self.interrupt
+            self.interrupt = None
+            left = c.session_end() - c.elapsed
+            lost = min(lost, left)
+            lines.append("")
+            if kind == "light":
+                lines.append(paint(f"  ☁ Bad light! The umpires take the players off at {score}, "
+                                   f"{lost // 6} overs early.", BLUE, BOLD))
+            elif lost >= left:
+                lines.append(paint(f"  ☂ {what}! The covers come on at {score}. "
+                                   f"No more play this session.", BLUE, BOLD))
+            else:
+                lines.append(paint(f"  ☂ {what}! The covers come on at {score}. "
+                                   f"{lost // 6} overs lost.", BLUE, BOLD))
+            breaks = self.lose_time(lost)
             if not breaks:
-                break
-        return msgs
+                lines.append(paint("  ▶ The covers come off and play resumes.", CYAN))
+        for d, name in breaks:
+            lines.append("")
+            lines.append(paint(f"  ⏸ {name}, Day {d}: {score}", CYAN, BOLD))
+            if inn.wickets < 10:
+                lines.append(paint(f"     {at_crease(inn)}", CYAN))
+            if not c.is_over():
+                lines += self.start_session()
+                if not c.is_over():
+                    lines.append(paint(f"  ▶ Play resumes: {c.label()} session", CYAN))
+        return lines, bool(breaks)
+
+    def announce_forecast(self):
+        f = FORECASTS[self.forecast]
+        say(f"Forecast: {paint(self.forecast, BOLD, f['colour'])}. {paint(f['text'], f['colour'])}")
 
     def scorecard(self):
         for inn in self.innings:
@@ -859,18 +959,11 @@ def play_innings(m, number, batting, bowling, follow_on=False, target=None):
             m.announce_conditions(inn)
 
         # Time moves on
-        breaks = m.clock.advance(1)
-        for d, name in breaks:
-            say()
-            say(paint(f"  ⏸ {name}, Day {d}: {batting.name} {inn.runs}/{inn.wickets} ({inn.overs()} ov)", CYAN, BOLD))
-            if inn.wickets < 10:
-                say(paint(f"     {at_crease(inn)}", CYAN))
-            if not m.clock.is_over():
-                for msg in m.new_session():
-                    say(msg)
-                if not m.clock.is_over():
-                    say(paint(f"  ▶ Play resumes: {m.clock.label()} session", CYAN))
-                    m.announce_conditions(inn)
+        lines, breaks = m.after_ball(inn)
+        for line in lines:
+            say(line)
+        if breaks and not m.clock.is_over():
+            m.announce_conditions(inn)
 
         # Should a simulation stop here?
         if mode != "ball":
@@ -980,9 +1073,10 @@ def match():
         say(f"Random pitch selected: {paint(pitch, BOLD)}")
 
     m = Match(team1, team2, venue, pitch, outfield)
-    if m.clock.wet:
+    if m.clock.wet and m.forecast != "Sunny":
         say(paint(f"Grey skies over {venue}. Rain could play a part in this one.", BLUE))
-    for msg in m.new_session():
+    m.announce_forecast()
+    for msg in m.start_session():
         say(msg)
 
     # ---------- First innings of each side ----------
